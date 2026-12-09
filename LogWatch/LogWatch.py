@@ -8,6 +8,7 @@ from datetime import datetime
 from rich.console import Console
 from rich.panel import Panel
 import matplotlib.pyplot as plt
+from urllib.parse import parse_qs, urlparse, urlsplit
 console = Console(highlight=False)
 
 class guard:
@@ -31,10 +32,10 @@ class guard:
         logging.debug(f'{self.spikes}')
         self.data = [*self.sql, *self.sus_ua, *self.br_force, *self.scanners, *self.xss_attack, *self.spikes]
         logging.debug(f'{self.data}')
-        self.total_req = 0
-        self.all_ips = []
-        self.total_sus_req = 0
-        self.unic_sus_ip = []
+        self.total_req = len(self.parsed_file)
+        self.all_ips = [row["IP"] for row in self.parsed_file]
+        self.total_sus_req = len(self.data)
+        self.unic_sus_ip = {elem["IP"] for elem in self.data if "IP" in elem}
         self.anomalies_count = {
                         'SQL Injection detected': 0,
                         'Sus UA': 0,
@@ -46,23 +47,15 @@ class guard:
 
 
     def display_report(self):
-        with open(self.log_path) as f:
-            for line in f:
-                logging.info(f'{line}')
-                if len(line) > 1:
-                    self.total_req += 1
-                    ips = line.split(' ')
-                    self.all_ips.append(ips)
-            for elem in self.data:
-                self.total_sus_req += 1
-                for key, value in elem.items():
-                    if key == 'IP':
-                        self.unic_sus_ip.append(value)
-                    if key == 'Description':
-                        logging.debug(f'{value}')
-                        logging.debug(f'{self.anomalies_count[value]}')
-                        self.anomalies_count[value] += 1
-        return self.total_req, len(tuple(self.unic_sus_ip)), self.anomalies_count, len(tuple(self.all_ips))
+        for description in self.anomalies_count:
+            self.anomalies_count[description] = 0
+        for elem in self.data:
+            for key, value in elem.items():
+                if key == 'Description':
+                    logging.debug(f'{value}')
+                    logging.debug(f'{self.anomalies_count[value]}')
+                    self.anomalies_count[value] += 1
+        return self.total_req, len(tuple(self.unic_sus_ip)), self.anomalies_count, len(set(self.all_ips))
 
 
 
@@ -71,16 +64,23 @@ class guard:
         
     def parser_log(self, path: str) -> list:
         result = []
-        regex = r'(?P<IP>\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}) (?P<auth_user>\w+|\-) (?P<remote_user>\w+|\-) (?P<date>\[\d{1,2}\/\w{3}\/\d{4}\:\d{2}\:\d{2}\:\d{2} [+-]\d+\]) (?P<full_method>\"[^\"]+\") (?P<status>\d{3}) (?P<size>\d+) (?P<http_refer>\"[^\"]+\") (?P<UA>\"[^\"]+\")'
+        parse_errors = 0
+        regex = r'(?P<IP>\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}) (?P<auth_user>\w+|\-) (?P<remote_user>\w+|\-) (?P<date>\[\d{1,2}\/\w{3}\/\d{4}\:\d{2}\:\d{2}\:\d{2} [+-]\d+\]) (?P<full_method>\"[^\"]+\") (?P<status>\d{3}) (?P<size>\d+|-) (?P<http_refer>\"[^\"]+\") (?P<UA>\"[^\"]+\")'
         with open(path, 'r') as file:
             for line in file:
+                if not line.strip():
+                    continue
                 match = re.search(regex, line)
                 if match:
                     ip = match.group('IP')
                     auth_user = match.group('auth_user')
                     remote_user = match.group('remote_user')
                     dt = match.group('date')
-                    dt = datetime.strptime(dt, "[%d/%b/%Y:%H:%M:%S %z]")
+                    try:
+                        dt = datetime.strptime(dt, "[%d/%b/%Y:%H:%M:%S %z]")
+                    except ValueError:
+                        parse_errors += 1
+                        continue
                     date = pd.to_datetime(dt)
                     full_method = match.group('full_method')
                     status = match.group('status')
@@ -99,6 +99,11 @@ class guard:
                         "UA": ua
                     }
                     result.append(log)
+                else:
+                    parse_errors += 1
+                    continue
+        if parse_errors:
+            logging.warning(f"Пропущено строк из-за ошибок разбора: {parse_errors}") 
         return result
 
 
@@ -108,7 +113,17 @@ class guard:
         regex = r'(?P<pattern>(OR 1=1|\' OR |UNION SELECT|DROP TABLE|DELETE|INSERT|UPDATE|\-\-|\/\*))'
         result = []
         for item  in data:
-            match = re.search(regex, item['full_method'], re.IGNORECASE)
+            match = None
+            parts = item["full_method"].strip('"').split(maxsplit=2)
+            url = parts[1]
+            params = parse_qs(urlsplit(url).query)
+            for values in params.values():
+                for value in values:
+                    match = re.search(regex, value, re.IGNORECASE)
+                    if match:
+                        break
+                if match:
+                    break
             if match:
                 triplet = {"Pattern": match.group('pattern'),
                             "Method": item['full_method'],
@@ -133,29 +148,31 @@ class guard:
         return result
 
     def brute_force(self, data: list, threshhold: int = 5) -> list:
+        if not data: return []
         df = pd.DataFrame(data)
         df = df[df['status'].isin([401, 403])]
         invalid = df.groupby('IP').filter(lambda x: x['status'].count() >= threshhold)
+        attemps = invalid["IP"].value_counts()
         invalid = invalid.drop_duplicates(subset=['IP'])
-        attemps = invalid['IP'].size
         invalid = invalid.to_dict('records')
         for elems in invalid:
-            elems['attemps'] = attemps
+            elems['attemps'] = int(attemps.get(elems["IP"], 0))
             elems['Description'] = 'Brute force detected'
         return invalid
 
 
 
     def detect_scanning(self, data: list, treshhold: int = 5) -> list:
+        if not data: return []
         df = pd.DataFrame(data)
         df = df[df['status'].isin([404])]
         invalid = df.groupby('IP').filter(lambda v: v['full_method'].nunique() >= treshhold)
         invalid = invalid.groupby('IP').filter(lambda x: x['status'].count() >= treshhold)
+        attemps = invalid["IP"].value_counts()
         invalid = invalid.drop_duplicates(subset=['IP'])
-        attemps = invalid['IP'].size
         invalid = invalid.to_dict('records')
         for elems in invalid:
-            elems['attemps'] = attemps
+            elems['attemps'] = int(attemps.get(elems["IP"], 0))
             elems['Description'] = 'Scanning detected'
         return invalid   
 
@@ -167,7 +184,7 @@ class guard:
             match = re.search(regex, line['full_method'], re.IGNORECASE)
             if match:
                 triplet = {
-                    "Patern": match.group('pattern'),
+                    "Pattern": match.group('pattern'),
                     "IP": line['IP'],
                     "full method": line['full_method'],
                     "Description": 'XSS attack detected'
@@ -179,14 +196,17 @@ class guard:
 
     def detect_spike(self, data: list) -> list:
         res =[]
+        if not data: return []
         df = pd.DataFrame(data)
         df = df[df['status'].isin([500, 502, 503])]
+        if df.empty: return []
         df['date'] = pd.to_datetime(df['date'])
         df['round_time'] = df['date'].dt.floor('min')
         invalid = df.groupby(['round_time']).size()
         arr = np.array(invalid)
         mn = np.mean(arr)
         st = np.std(arr)
+        if st == 0: return []
         z_score = (arr-mn)/st
         mask = z_score > 2
         outliers = invalid[mask]
